@@ -378,6 +378,7 @@ void AssemblyGraph::findSuperbubbleChains(
 
         // This Superbubble has not yet been added to any chain.
         // We will start a new chain here.
+        bool isCircular = false;
 
         // Create the forward portion of this chain.
         forward.clear();
@@ -390,10 +391,25 @@ void AssemblyGraph::findSuperbubbleChains(
             const vector<uint64_t>& nextVector = it->second;
             SHASTA2_ASSERT(nextVector.size() == 1);
             const uint64_t nextSuperbubbleId = nextVector.front();
+
+            if(nextSuperbubbleId == superbubbleId) {
+                isCircular = true;
+                break;
+            }
+
             forward.push_back(nextSuperbubbleId);
             // cout << "Forward: " << nextSuperbubbleId << endl;
 
             v = superbubbles[nextSuperbubbleId].targetVertex;
+        }
+
+        // Don't store a circular SuperbubbleChain.
+        if(isCircular) {
+            wasUsed[superbubbleId] = true;
+            for(const uint64_t id: forward) {
+                wasUsed[id] = true;
+            }
+            continue;
         }
 
         // Create the backward portion of this chain.
