@@ -21,7 +21,7 @@ assembler.accessJourneys()
 
 # Load the specified assembly stage and assemble sequence.
 assemblyGraph = assembler.getAssemblyGraph(arguments.inputStage, options)
-assemblyGraph.strandSymmetricPhaseSuperbubbleChains("Python")
+assemblyGraph.strandSymmetricPhaseSuperbubbleChains("")
 assemblyGraph.strandSymmetricCompress()
 
 # Write it out.
