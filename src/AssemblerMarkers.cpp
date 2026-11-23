@@ -140,6 +140,7 @@ void Assembler::writeMarkerKmersInformationToHtmlLog(uint64_t minAnchorCoverage,
     const uint64_t width = 800;
     const uint64_t height = 600;
 
+    htmlLog << "<h2>Marker k-mers</h2>";
     try {   
         writeGnuPlotPngToHtml(htmlLog, width, height,gnuplotCommands);
     } catch (std::exception& e) {
