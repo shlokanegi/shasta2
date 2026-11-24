@@ -36,10 +36,10 @@ void AssemblyGraph::separateStrands(const string& debugOutputBaseName)
     const uint64_t maxLengthEnd = 100000000;
 
     for(uint64_t maxLength=maxLengthStart; maxLength<=maxLengthEnd; maxLength*=2) {
-        separateStrands(maxLength, debugOutputBaseName);    
+        separateStrands(maxLength, debugOutputBaseName + "-maxLength-" + to_string(maxLength));    
     }
 
-    separateStrandsGlobal(debugOutputBaseName);
+    separateStrandsGlobal(debugOutputBaseName + "-Global");
 }
 
 

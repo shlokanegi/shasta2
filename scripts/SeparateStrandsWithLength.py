@@ -19,7 +19,7 @@ assembler.accessAnchors()
 assembler.accessJourneys()
 
 assemblyGraph = assembler.getAssemblyGraph(arguments.inputStage, options)
-assemblyGraph.separateStrandsWithLength(arguments.maxLength, "Python")
+assemblyGraph.separateStrandsWithLength(arguments.maxLength, "Python-" + str(arguments.maxLength))
 assemblyGraph.strandSymmetricCompress()
 assemblyGraph.write(arguments.outputStage)
 
