@@ -43,7 +43,12 @@ StrandContact::StrandContact(
             "</head>"
             "<body onload='makeAllTablesCopyable()'>";
         html << "<h1>Strand contact " << strandContactId << "</h1>";
+    } else {
+        // Make sure html converts to bool false.
+        html << "0";
+        SHASTA2_ASSERT(not html);
     }
+    
 
     // Segment pairs and read occurrences.
     gatherSegmentPairs();
