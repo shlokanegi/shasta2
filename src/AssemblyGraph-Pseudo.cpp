@@ -1,4 +1,7 @@
 #include "AssemblyGraph.hpp"
+#include "Anchor.hpp"
+#include <algorithm>
+#include <map>
 #include "Superbubble.hpp"
 #include <functional>
 #include <limits>
@@ -82,8 +85,10 @@ void AssemblyGraph::makePseudo()
             vector<edge_descriptor> path;
             vector<vertex_descriptor> pathVertices = {vS};
             bool tooMany = false;
+            uint64_t dfsCalls = 0;   // opt20 pbx2 variant: work budget on the path search
             std::function<void(vertex_descriptor)> dfs = [&](vertex_descriptor v) {
-                if(tooMany) {
+                if(tooMany or (++dfsCalls > 1000000)) {
+                    tooMany = true;
                     return;
                 }
                 if(v == vT) {
@@ -258,6 +263,215 @@ void AssemblyGraph::makePseudo()
     }
 
 
+
+
+    // opt20 variant pbx2 (pbx after review wf_3b2382df-880): after phasing, link every superbubble still present
+    // (any size, simple bubbles included) through one path, so the pseudo path does not end at an unphased bubble
+    // or tangle. The path comes from two exact dynamic programs over the superbubble's topological order: the path
+    // with the highest bottleneck read coverage (minimum step coverage; ties: more anchors) is taken, unless its
+    // anchors are a subsequence of the path through the most anchors (a skip: reads that under-call a homopolymer
+    // skip an anchor), in which case the most-anchors path is taken. Superbubbles with a cycle are left alone. The
+    // other internal edges are moved off the source and target onto one copy of each boundary vertex (shared by
+    // neighbouring superbubbles), so their sequence is still written, as separate segments. The Final assembly was
+    // already written. At the end every edge is marked assembled (all steps carry Final's sequence).
+    {
+        compress();
+        vector<Superbubble> superbubbles;
+        findSuperbubbles(superbubbles);
+        removeContainedSuperbubbles(superbubbles);
+        std::map<vertex_descriptor, vertex_descriptor> copyOf;
+        auto getCopy = [&](vertex_descriptor v) {
+            const auto it = copyOf.find(v);
+            if(it != copyOf.end()) {
+                return it->second;
+            }
+            const vertex_descriptor vCopy =
+                add_vertex(AssemblyGraphVertex(assemblyGraph[v].anchorId, nextVertexId++), assemblyGraph);
+            copyOf.insert({v, vCopy});
+            return vCopy;
+        };
+        auto minStepCoverage = [&](edge_descriptor e) {
+            uint64_t m = std::numeric_limits<uint64_t>::max();
+            for(const AssemblyGraphEdgeStep& step: assemblyGraph[e]) {
+                m = min(m, uint64_t(step.anchorPair.orientedReadIds.size()));
+            }
+            return assemblyGraph[e].empty() ? uint64_t(0) : m;
+        };
+        class Opt20Best {
+        public:
+            uint64_t steps = 0;
+            uint64_t bottleneck = 0;
+            edge_descriptor predecessor;
+            bool reached = false;
+        };
+        uint64_t linkedCount = 0;
+        uint64_t cyclicCount = 0;
+        for(const Superbubble& superbubble: superbubbles) {
+            const vertex_descriptor vS = superbubble.sourceVertex;
+            const vertex_descriptor vT = superbubble.targetVertex;
+            if((vS == vT) or (superbubble.internalEdges.size() < 2)) {
+                continue;
+            }
+            const std::set<edge_descriptor> internal(superbubble.internalEdges.begin(), superbubble.internalEdges.end());
+
+            // Topological order (Kahn) of the superbubble over its internal edges.
+            vector<vertex_descriptor> vertices = {vS};
+            vertices.insert(vertices.end(), superbubble.internalVertices.begin(), superbubble.internalVertices.end());
+            vertices.push_back(vT);
+            std::map<vertex_descriptor, uint64_t> inDegree;
+            for(const vertex_descriptor v: vertices) {
+                inDegree[v] = 0;
+            }
+            for(const edge_descriptor e: internal) {
+                ++inDegree[target(e, assemblyGraph)];
+            }
+            vector<vertex_descriptor> order;
+            vector<vertex_descriptor> ready;
+            for(const vertex_descriptor v: vertices) {
+                if(inDegree[v] == 0) {
+                    ready.push_back(v);
+                }
+            }
+            while(not ready.empty()) {
+                const vertex_descriptor v = ready.back();
+                ready.pop_back();
+                order.push_back(v);
+                BGL_FORALL_OUTEDGES(v, e, assemblyGraph, AssemblyGraph) {
+                    if(internal.contains(e)) {
+                        const vertex_descriptor w = target(e, assemblyGraph);
+                        if(--inDegree[w] == 0) {
+                            ready.push_back(w);
+                        }
+                    }
+                }
+            }
+            if((order.size() != vertices.size()) or (order.front() != vS)) {
+                ++cyclicCount;
+                cout << "opt20 pbx2: " << anchorIdToString(assemblyGraph[vS].anchorId) << " -> " <<
+                    anchorIdToString(assemblyGraph[vT].anchorId) << " has a cycle, left alone." << endl;
+                continue;
+            }
+
+            // Two dynamic programs: most anchors (steps; ties: bottleneck) and highest bottleneck (ties: steps).
+            auto run = [&](bool byCoverage) {
+                std::map<vertex_descriptor, Opt20Best> best;
+                best[vS].reached = true;
+                best[vS].bottleneck = std::numeric_limits<uint64_t>::max();
+                for(const vertex_descriptor v: order) {
+                    const Opt20Best bv = best[v];
+                    if(not bv.reached) {
+                        continue;
+                    }
+                    BGL_FORALL_OUTEDGES(v, e, assemblyGraph, AssemblyGraph) {
+                        if(not internal.contains(e)) {
+                            continue;
+                        }
+                        const uint64_t steps = bv.steps + assemblyGraph[e].size();
+                        const uint64_t bottleneck = min(bv.bottleneck, minStepCoverage(e));
+                        Opt20Best& bw = best[target(e, assemblyGraph)];
+                        const bool better = (not bw.reached) or (byCoverage ?
+                            ((bottleneck > bw.bottleneck) or ((bottleneck == bw.bottleneck) and (steps > bw.steps))) :
+                            ((steps > bw.steps) or ((steps == bw.steps) and (bottleneck > bw.bottleneck))));
+                        if(better) {
+                            bw.reached = true;
+                            bw.steps = steps;
+                            bw.bottleneck = bottleneck;
+                            bw.predecessor = e;
+                        }
+                    }
+                }
+                vector<edge_descriptor> path;
+                SHASTA2_ASSERT(best[vT].reached);
+                for(vertex_descriptor v = vT; v != vS; ) {
+                    const edge_descriptor e = best[v].predecessor;
+                    path.push_back(e);
+                    v = source(e, assemblyGraph);
+                }
+                std::reverse(path.begin(), path.end());
+                return make_pair(path, best[vT]);
+            };
+            const auto bySteps = run(false);
+            const auto byCoverage = run(true);
+
+            // Is the best-coverage path a skip of the most-anchors path (its anchors a subsequence of the other's)?
+            auto anchorsOf = [&](const vector<edge_descriptor>& path) {
+                vector<AnchorId> anchors;
+                for(const edge_descriptor e: path) {
+                    for(const AssemblyGraphEdgeStep& step: assemblyGraph[e]) {
+                        if(anchors.empty()) {
+                            anchors.push_back(step.anchorPair.anchorIdA);
+                        }
+                        anchors.push_back(step.anchorPair.anchorIdB);
+                    }
+                }
+                return anchors;
+            };
+            const vector<AnchorId> anchorsSteps = anchorsOf(bySteps.first);
+            const vector<AnchorId> anchorsCoverage = anchorsOf(byCoverage.first);
+            uint64_t j = 0;
+            for(uint64_t i=0; (i<anchorsSteps.size()) and (j<anchorsCoverage.size()); i++) {
+                if(anchorsSteps[i] == anchorsCoverage[j]) {
+                    ++j;
+                }
+            }
+            const bool skip = (j == anchorsCoverage.size());
+            const vector<edge_descriptor> chosen = skip ? bySteps.first : byCoverage.first;
+
+            uint64_t internalLength = 0;
+            for(const edge_descriptor e: superbubble.internalEdges) {
+                internalLength += assemblyGraph[e].length();
+            }
+            cout << "opt20 pbx2: " << anchorIdToString(assemblyGraph[vS].anchorId) << " -> " <<
+                anchorIdToString(assemblyGraph[vT].anchorId) << " internal edges " <<
+                superbubble.internalEdges.size() << " internal length " << internalLength <<
+                (skip ? " rule most-anchors (skip)" : " rule coverage") <<
+                " most-anchors path steps " << bySteps.second.steps << " bottleneck " << bySteps.second.bottleneck <<
+                " best-coverage path steps " << byCoverage.second.steps << " bottleneck " <<
+                byCoverage.second.bottleneck << endl;
+
+            // One new edge from the source to the target with the steps (and sequence) of the chosen path.
+            edge_descriptor eNew;
+            tie(eNew, ignore) = add_edge(vS, vT, AssemblyGraphEdge(nextEdgeId++), assemblyGraph);
+            AssemblyGraphEdge& newEdge = assemblyGraph[eNew];
+            for(const edge_descriptor e: chosen) {
+                for(const AssemblyGraphEdgeStep& step: assemblyGraph[e]) {
+                    newEdge.push_back(step);
+                }
+            }
+            newEdge.wasAssembled = true;
+            const std::set<edge_descriptor> chosenEdges(chosen.begin(), chosen.end());
+            for(const edge_descriptor e: chosen) {
+                boost::remove_edge(e, assemblyGraph);
+            }
+
+            // Move the other internal edges that touch the source or target onto the copies of those vertices.
+            for(const edge_descriptor e: superbubble.internalEdges) {
+                if(chosenEdges.contains(e)) {
+                    continue;
+                }
+                vertex_descriptor vA = source(e, assemblyGraph);
+                vertex_descriptor vB = target(e, assemblyGraph);
+                if((vA != vS) and (vB != vT)) {
+                    continue;
+                }
+                if(vA == vS) {
+                    vA = getCopy(vS);
+                }
+                if(vB == vT) {
+                    vB = getCopy(vT);
+                }
+                add_edge(vA, vB, assemblyGraph[e], assemblyGraph);
+                boost::remove_edge(e, assemblyGraph);
+            }
+            ++linkedCount;
+        }
+        cout << "opt20 pbx2: linked " << linkedCount << " superbubbles after pseudo phasing, " << cyclicCount <<
+            " with a cycle left alone." << endl;
+        compress();
+        BGL_FORALL_EDGES(e, assemblyGraph, AssemblyGraph) {
+            assemblyGraph[e].wasAssembled = true;
+        }
+    }
 
     performanceLog << timestamp << "AssemblyGraph::makePseudo ends." << endl;
     if(debug) {

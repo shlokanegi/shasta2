@@ -753,7 +753,7 @@ void AssemblyGraph::writeGfa(ostream& gfa) const
     BGL_FORALL_VERTICES(v, assemblyGraph, AssemblyGraph) {
         if((out_degree(v, assemblyGraph) == 0) and (in_degree(v, assemblyGraph) > 1)) {
             const string dummyEdgeName = "Vertex" + to_string(id(v));
-            gfa << dummyEdgeName << "\t*\tLN:i:0\n";
+            gfa << "S\t" << dummyEdgeName << "\t*\tLN:i:0\n";   // opt20 pbx2 variant: GFA record type was missing
             BGL_FORALL_INEDGES(v, segment, assemblyGraph, AssemblyGraph) {
                 gfa <<
                     "L\t" << id(segment) << "\t+\t" <<
@@ -762,7 +762,7 @@ void AssemblyGraph::writeGfa(ostream& gfa) const
         }
         if((in_degree(v, assemblyGraph) == 0) and (out_degree(v, assemblyGraph) > 1)) {
             const string dummyEdgeName = "Vertex" + to_string(id(v));
-            gfa << dummyEdgeName << "\t*\tLN:i:0\n";
+            gfa << "S\t" << dummyEdgeName << "\t*\tLN:i:0\n";   // opt20 pbx2 variant: GFA record type was missing
             BGL_FORALL_OUTEDGES(v, segment, assemblyGraph, AssemblyGraph) {
                 gfa <<
                     "L\t" << dummyEdgeName << "\t+\t" <<
