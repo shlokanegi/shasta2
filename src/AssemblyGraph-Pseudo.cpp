@@ -1,4 +1,8 @@
 #include "AssemblyGraph.hpp"
+#include "Superbubble.hpp"
+#include <functional>
+#include <limits>
+#include <set>
 #include "deduplicate.hpp"
 #include "GTest.hpp"
 #include "htmlLog.hpp"
@@ -28,6 +32,126 @@ void AssemblyGraph::makePseudo()
     const bool debug = false;
     if(debug) {
         cout << "AssemblyGraph::makePseudo begins." << endl;
+    }
+
+    // opt20 variant psc: before phasing, replace every small superbubble that has internal vertices
+    // (<= 1000 bases of internal sequence) by its best-supported source-to-target path, so the pseudo
+    // path does not end at a tiny unresolved tangle. The Final assembly was already written.
+    {
+        const uint64_t opt20MaxInternalLength = 1000;
+        const uint64_t opt20MaxPathCount = 64;
+        vector<Superbubble> superbubbles;
+        findSuperbubbles(superbubbles);
+        removeContainedSuperbubbles(superbubbles);
+        std::set<edge_descriptor> removedEdges;
+        uint64_t collapsedCount = 0;
+        for(const Superbubble& superbubble: superbubbles) {
+            if(superbubble.isBubble()) {
+                continue;
+            }
+            const vertex_descriptor vS = superbubble.sourceVertex;
+            const vertex_descriptor vT = superbubble.targetVertex;
+            if(vS == vT) {
+                continue;
+            }
+
+            // Skip it if it shares an edge with one already collapsed (pointer comparison only).
+            bool overlaps = false;
+            for(const edge_descriptor e: superbubble.internalEdges) {
+                if(removedEdges.contains(e)) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if(overlaps) {
+                continue;
+            }
+
+            // Size limit.
+            uint64_t totalLength = 0;
+            for(const edge_descriptor e: superbubble.internalEdges) {
+                totalLength += assemblyGraph[e].length();
+            }
+            if(totalLength > opt20MaxInternalLength) {
+                continue;
+            }
+
+            // Enumerate source-to-target paths that use only internal edges.
+            const std::set<edge_descriptor> internal(superbubble.internalEdges.begin(), superbubble.internalEdges.end());
+            vector< vector<edge_descriptor> > paths;
+            vector<edge_descriptor> path;
+            vector<vertex_descriptor> pathVertices = {vS};
+            bool tooMany = false;
+            std::function<void(vertex_descriptor)> dfs = [&](vertex_descriptor v) {
+                if(tooMany) {
+                    return;
+                }
+                if(v == vT) {
+                    paths.push_back(path);
+                    if(paths.size() > opt20MaxPathCount) {
+                        tooMany = true;
+                    }
+                    return;
+                }
+                BGL_FORALL_OUTEDGES(v, e, assemblyGraph, AssemblyGraph) {
+                    if(not internal.contains(e)) {
+                        continue;
+                    }
+                    const vertex_descriptor vNext = target(e, assemblyGraph);
+                    if(std::find(pathVertices.begin(), pathVertices.end(), vNext) != pathVertices.end()) {
+                        continue;   // opt20 psc2: simple paths only
+                    }
+                    path.push_back(e);
+                    pathVertices.push_back(vNext);
+                    dfs(vNext);
+                    pathVertices.pop_back();
+                    path.pop_back();
+                }
+            };
+            dfs(vS);
+            if(tooMany or paths.empty()) {
+                continue;
+            }
+
+            // Best path (opt20 psc2): most anchors (steps) first, then highest minimum average coverage.
+            uint64_t best = 0;
+            double bestMin = -1.;
+            uint64_t bestSteps = 0;
+            for(uint64_t i=0; i<paths.size(); i++) {
+                double minCoverage = std::numeric_limits<double>::max();
+                uint64_t steps = 0;
+                for(const edge_descriptor e: paths[i]) {
+                    minCoverage = min(minCoverage, assemblyGraph[e].averageCoverage());
+                    steps += assemblyGraph[e].size();
+                }
+                if((steps > bestSteps) or ((steps == bestSteps) and (minCoverage > bestMin))) {
+                    best = i;
+                    bestMin = minCoverage;
+                    bestSteps = steps;
+                }
+            }
+
+            // Replace the internal edges by one edge carrying the steps (and sequence) of the best path.
+            edge_descriptor eNew;
+            tie(eNew, ignore) = add_edge(vS, vT, AssemblyGraphEdge(nextEdgeId++), assemblyGraph);
+            AssemblyGraphEdge& newEdge = assemblyGraph[eNew];
+            bool allAssembled = true;
+            for(const edge_descriptor e: paths[best]) {
+                const AssemblyGraphEdge& edge = assemblyGraph[e];
+                allAssembled = allAssembled and edge.wasAssembled;
+                for(const AssemblyGraphEdgeStep& step: edge) {
+                    newEdge.push_back(step);
+                }
+            }
+            newEdge.wasAssembled = allAssembled;
+            for(const edge_descriptor e: superbubble.internalEdges) {
+                removedEdges.insert(e);
+                boost::remove_edge(e, assemblyGraph);
+            }
+            ++collapsedCount;
+        }
+        cout << "opt20 psc: collapsed " << collapsedCount << " small superbubbles before pseudo phasing." << endl;
+        compress();
     }
 
     // Gather candidate Segments.
