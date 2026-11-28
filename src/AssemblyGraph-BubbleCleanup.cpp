@@ -399,7 +399,10 @@ bool AssemblyGraph::analyzeBubble(
                     " against " << assemblyGraph[bubble.edges[i1]].id << endl;
             }
 
-            if(areSimilarSequences(sequence0, sequence1, minRepeatCount, html)) {
+            // opt20 variant bc1kmm: merge only copy-number-scale length differences (>= 1000 bases).
+            const uint64_t opt20Diff = (sequence0.size() > sequence1.size()) ?
+                sequence0.size() - sequence1.size() : sequence1.size() - sequence0.size();
+            if((opt20Diff >= 1000)) {
                 similarPairs.emplace_back(i0, i1);
             }
         }
