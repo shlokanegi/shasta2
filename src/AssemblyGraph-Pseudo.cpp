@@ -3,7 +3,7 @@
 #include <array>
 #include <fstream>
 #include <memory>
-#define OPT20_PSS_APPLY 1
+#define OPT20_PSS_APPLY 2
 #define OPT20_PSS_STEPS 2000
 #define OPT20_PSS_MIN_S1 10
 #include "Anchor.hpp"
@@ -306,8 +306,16 @@ void AssemblyGraph::makePseudo()
             }
             bool slotUsed = false;
 #if OPT20_PSS_APPLY
+#if OPT20_PSS_APPLY == 2
+            // The reads decide when they are unanimous or nearly so: the majority leads by a read or more and the
+            // other pairing has at most a fifth of it (the matrix holds fractions).
+            const double readsBest = max(readsIn, readsOut);
+            const double readsOther = min(readsIn, readsOut);
+            const bool readsDecide = (readsBest - readsOther >= 1.) and (readsOther <= 0.2 * readsBest);
+#else
             // Unanimous reads decide: at least one read for one pairing and none for the other.
             const bool readsDecide = (min(readsIn, readsOut) == 0.) and (max(readsIn, readsOut) >= 1.);
+#endif
             if((slotPhase >= 0) and (not readsDecide)) {
                 slotUsed = true;
                 ++opt20SlotUsedCount;
