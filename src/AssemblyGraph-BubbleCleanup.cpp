@@ -399,7 +399,7 @@ bool AssemblyGraph::analyzeBubble(
                     " against " << assemblyGraph[bubble.edges[i1]].id << endl;
             }
 
-            // opt20 variant bc1kmmpsc2pbx2psst: merge only copy-number-scale length differences (>= 1000 bases).
+            // opt20 variant bc1kmmpsc2pbx2pssc: merge only copy-number-scale length differences (>= 1000 bases).
             const uint64_t opt20Diff = (sequence0.size() > sequence1.size()) ?
                 sequence0.size() - sequence1.size() : sequence1.size() - sequence0.size();
             if((opt20Diff >= 1000)) {

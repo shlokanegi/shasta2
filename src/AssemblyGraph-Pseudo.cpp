@@ -2,6 +2,7 @@
 #include "ExternalAnchors.hpp"
 #include <array>
 #include <fstream>
+#include <map>
 #include <memory>
 #define OPT20_PSS_APPLY 2
 #define OPT20_PSS_STEPS 2000
@@ -198,7 +199,7 @@ void AssemblyGraph::makePseudo()
         return -1;
     };
     std::ofstream opt20Log("PseudoPhasing-opt20.tsv");
-    opt20Log << "segment\tsteps\tlength\tanchor0\tanchor1\tm00\tm01\tm10\tm11\tG0\tG1\treads_in_phase\t"
+    opt20Log << "pass\tent_src\texit_src\tsegment\tsteps\tlength\tanchor0\tanchor1\tm00\tm01\tm10\tm11\tG0\tG1\treads_in_phase\t"
         "ent0_s1\tent0_n\tent1_s1\tent1_n\texit0_s1\texit0_n\texit1_s1\texit1_n\tslot_phase\tslot_used\tin_phase\t"
         "ent0\tent1\texit0\texit1\tent0_steps\tent1_steps\texit0_steps\texit1_steps\n";
     uint64_t opt20SlotUsedCount = 0;
@@ -228,8 +229,23 @@ void AssemblyGraph::makePseudo()
     }
 
 
-    // Process them one by one.
-    for(const Segment segment: segmentsToBeProcessed) {
+    // opt20 variant pssc: the decisions are taken in passes, so that slot phase is carried through chains of bubbles
+    // that hold no slot-1 anchor themselves (a long homozygous stretch is several such decisions in a row).
+    //   pass 0: the reads decide, or the slots are known on both sides;
+    //   pass 1: the slots are known on one side: the pairing the reads prefer is taken (it is arbitrary without
+    //           reads) and the known side's orientation is handed to the two segments of the other side; repeated
+    //           while it changes something, decisions whose two sides have become known being taken by the slots;
+    //   pass 2: whatever is left, by the reads.
+    // opt20EdgeSlot: handed-over orientation by segment id, +1 the slot-1 branch, -1 the other one.
+    std::map<uint64_t, int> opt20EdgeSlot;
+    vector<bool> opt20Done(segmentsToBeProcessed.size(), false);
+    for(uint64_t opt20Pass=0; opt20Pass<3; ) {
+    bool opt20Progress = false;
+    for(uint64_t opt20Index=0; opt20Index<segmentsToBeProcessed.size(); opt20Index++) {
+        if(opt20Done[opt20Index]) {
+            continue;
+        }
+        const Segment segment = segmentsToBeProcessed[opt20Index];
         if(debug) {
             cout << "Working on " << id(segment) << endl;
         }
@@ -244,6 +260,7 @@ void AssemblyGraph::makePseudo()
             if(debug) {
                 cout << "Skipping degenerate tangle." << endl;
             }
+            opt20Done[opt20Index] = true;
             continue;
         }
 
@@ -300,23 +317,42 @@ void AssemblyGraph::makePseudo()
             auto clear = [](uint64_t a, uint64_t b) {
                 return (a != b) and (max(a, b) >= uint64_t(OPT20_PSS_MIN_S1)) and (max(a, b) >= 4 * min(a, b));
             };
+            // Orientation of a side: +1 when its segment 0 is the slot-1 branch, -1 when its segment 1 is, 0 unknown.
+            // Its own anchors first (source 1), then what an earlier decision handed over (source 2).
+            auto orientation = [&](const std::array<uint64_t, 2>& s1, uint64_t id0, uint64_t id1, int& src) -> int {
+                if(clear(s1[0], s1[1])) {
+                    src = 1;
+                    return (s1[0] > s1[1]) ? 1 : -1;
+                }
+                const auto it0 = opt20EdgeSlot.find(id0);
+                const auto it1 = opt20EdgeSlot.find(id1);
+                if((it0 != opt20EdgeSlot.end()) and (it1 != opt20EdgeSlot.end()) and (it0->second == -it1->second)) {
+                    src = 2;
+                    return it0->second;
+                }
+                src = 0;
+                return 0;
+            };
+            int entSource = 0;
+            int exitSource = 0;
+            const int entOrientation = orientation(entS1, id(tangle.entrances[0]), id(tangle.entrances[1]), entSource);
+            const int exitOrientation = orientation(exitS1, id(tangle.exits[0]), id(tangle.exits[1]), exitSource);
             int slotPhase = -1;   // 1 in-phase, 0 out-of-phase, -1 no call
-            if(clear(entS1[0], entS1[1]) and clear(exitS1[0], exitS1[1])) {
-                slotPhase = ((entS1[0] > entS1[1]) == (exitS1[0] > exitS1[1])) ? 1 : 0;
+            if((entOrientation != 0) and (exitOrientation != 0)) {
+                slotPhase = (entOrientation == exitOrientation) ? 1 : 0;
             }
-            bool slotUsed = false;
-#if OPT20_PSS_APPLY
-#if OPT20_PSS_APPLY == 2
             // The reads decide when they are unanimous or nearly so: the majority leads by a read or more and the
             // other pairing has at most a fifth of it (the matrix holds fractions).
             const double readsBest = max(readsIn, readsOut);
             const double readsOther = min(readsIn, readsOut);
             const bool readsDecide = (readsBest - readsOther >= 1.) and (readsOther <= 0.2 * readsBest);
-#else
-            // Unanimous reads decide: at least one read for one pairing and none for the other.
-            const bool readsDecide = (min(readsIn, readsOut) == 0.) and (max(readsIn, readsOut) >= 1.);
-#endif
-            if((slotPhase >= 0) and (not readsDecide)) {
+            const bool bothKnown = (slotPhase >= 0);
+            const bool oneKnown = ((entOrientation != 0) != (exitOrientation != 0));
+            if(not (readsDecide or bothKnown or ((opt20Pass == 1) and oneKnown) or (opt20Pass == 2))) {
+                continue;   // not in this pass
+            }
+            bool slotUsed = false;
+            if(bothKnown and (not readsDecide)) {
                 slotUsed = true;
                 ++opt20SlotUsedCount;
                 if((slotPhase == 1) != inPhase) {
@@ -324,7 +360,17 @@ void AssemblyGraph::makePseudo()
                 }
                 inPhase = (slotPhase == 1);
             }
-#endif
+            // Hand the known side's orientation to the two segments of the other side, through the pairing taken.
+            if(oneKnown) {
+                if(entOrientation != 0) {
+                    opt20EdgeSlot[id(tangle.exits[inPhase ? 0 : 1])] = entOrientation;
+                    opt20EdgeSlot[id(tangle.exits[inPhase ? 1 : 0])] = -entOrientation;
+                } else {
+                    opt20EdgeSlot[id(tangle.entrances[inPhase ? 0 : 1])] = exitOrientation;
+                    opt20EdgeSlot[id(tangle.entrances[inPhase ? 1 : 0])] = -exitOrientation;
+                }
+            }
+            opt20Log << opt20Pass << "\t" << entSource << "\t" << exitSource << "\t";
             opt20Log << id(segment) << "\t" << assemblyGraph[segment].size() << "\t" << assemblyGraph[segment].length() << "\t" <<
                 anchorIdToString(assemblyGraph[v0].anchorId) << "\t" << anchorIdToString(assemblyGraph[v1].anchorId) << "\t" <<
                 tm[0][0] << "\t" << tm[0][1] << "\t" << tm[1][0] << "\t" << tm[1][1] << "\t" <<
@@ -376,6 +422,13 @@ void AssemblyGraph::makePseudo()
 
         // Now we can remove our Segment.
         boost::remove_edge(segment, assemblyGraph);
+        opt20Done[opt20Index] = true;
+        opt20Progress = true;
+    }
+    if((opt20Pass == 1) and opt20Progress) {
+        continue;   // pass 1 again: orientations were handed over
+    }
+    ++opt20Pass;
     }
 
 
