@@ -1,4 +1,10 @@
 #include "AssemblyGraph.hpp"
+#include "ExternalAnchors.hpp"
+#include <array>
+#include <fstream>
+#include <memory>
+#define OPT20_PSS_APPLY 0
+#define OPT20_PSS_MAX_READS 0
 #include "Anchor.hpp"
 #include <algorithm>
 #include <map>
@@ -159,6 +165,43 @@ void AssemblyGraph::makePseudo()
         compress();
     }
 
+    // opt20 variant pslog / pss: vg call's haplotype slot of an external anchor (@s0 / @s1 in its name), for the
+    // slot tie-break below. -1 when unknown. OPT20_PSS_APPLY and OPT20_PSS_MAX_READS are set by build_variants.sh.
+    const uint64_t opt20SlotSteps = 300;
+    std::unique_ptr<ExternalAnchors> opt20ExternalAnchors;
+    if(not assemblyGraph.options.externalAnchorsName.empty()) {
+        opt20ExternalAnchors = std::make_unique<ExternalAnchors>(
+            assemblyGraph.options.externalAnchorsName, ExternalAnchors::AccessExisting());
+    }
+    auto opt20SlotOf = [&](AnchorId anchorId) -> int {
+        if(not opt20ExternalAnchors) {
+            return -1;
+        }
+        const uint64_t i = anchorId >> 1;
+        if(i >= opt20ExternalAnchors->names.size()) {
+            return -1;
+        }
+        const auto name = opt20ExternalAnchors->names[i];
+        for(uint64_t k=0; k+2<name.size(); k++) {
+            if((name[k] == '@') and (name[k+1] == 's')) {
+                if(name[k+2] == '0') {
+                    return 0;
+                }
+                if(name[k+2] == '1') {
+                    return 1;
+                }
+                return -1;
+            }
+        }
+        return -1;
+    };
+    std::ofstream opt20Log("PseudoPhasing-opt20.tsv");
+    opt20Log << "segment\tsteps\tlength\tanchor0\tanchor1\tm00\tm01\tm10\tm11\tG0\tG1\treads_in_phase\t"
+        "ent0_s1\tent0_n\tent1_s1\tent1_n\texit0_s1\texit0_n\texit1_s1\texit1_n\tslot_phase\tslot_used\tin_phase\t"
+        "ent0\tent1\texit0\texit1\tent0_steps\tent1_steps\texit0_steps\texit1_steps\n";
+    uint64_t opt20SlotUsedCount = 0;
+    uint64_t opt20SlotChangedCount = 0;
+
     // Gather candidate Segments.
     vector<Segment> segmentsToBeProcessed;
     BGL_FORALL_EDGES(segment, assemblyGraph, AssemblyGraph) {
@@ -220,7 +263,68 @@ void AssemblyGraph::makePseudo()
 
         // Decide if we connect the entrances to the exits in-phase or
         // out-of-phase.
-        const bool inPhase = hypothesis0.connectivityMatrix[0][0];
+        // opt20 variant pslog / pss: the reads' pairing, the slots' pairing, and the tie-break.
+        const bool readsInPhase = hypothesis0.connectivityMatrix[0][0];
+        bool inPhase = readsInPhase;
+        {
+            const auto& tm = tangleMatrix.tangleMatrix;
+            const double readsIn = double(tm[0][0]) + double(tm[1][1]);
+            const double readsOut = double(tm[0][1]) + double(tm[1][0]);
+            std::array<uint64_t, 2> entS1 = {0, 0}, entN = {0, 0}, exitS1 = {0, 0}, exitN = {0, 0};
+            for(uint64_t i=0; i<2; i++) {
+                const AssemblyGraphEdge& e = assemblyGraph[tangle.entrances[i]];
+                const uint64_t n = e.size();
+                // The last anchor of an entrance is the shared source of the segment: use each step's first anchor.
+                for(uint64_t k=(n > opt20SlotSteps ? n - opt20SlotSteps : 0); k<n; k++) {
+                    const int slot = opt20SlotOf(e[k].anchorPair.anchorIdA);
+                    if(slot >= 0) {
+                        ++entN[i];
+                        entS1[i] += uint64_t(slot);
+                    }
+                }
+                const AssemblyGraphEdge& x = assemblyGraph[tangle.exits[i]];
+                const uint64_t m = x.size();
+                // The first anchor of an exit is the shared target of the segment: use each step's second anchor.
+                for(uint64_t k=0; k<min(m, opt20SlotSteps); k++) {
+                    const int slot = opt20SlotOf(x[k].anchorPair.anchorIdB);
+                    if(slot >= 0) {
+                        ++exitN[i];
+                        exitS1[i] += uint64_t(slot);
+                    }
+                }
+            }
+            // The slots make a call when, on both sides, one branch carries the slot-1 anchors and the other
+            // (almost) none: at least 4 times as many, and they differ.
+            auto clear = [](uint64_t a, uint64_t b) {
+                return (a != b) and (max(a, b) >= 4 * min(a, b));
+            };
+            int slotPhase = -1;   // 1 in-phase, 0 out-of-phase, -1 no call
+            if(clear(entS1[0], entS1[1]) and clear(exitS1[0], exitS1[1])) {
+                slotPhase = ((entS1[0] > entS1[1]) == (exitS1[0] > exitS1[1])) ? 1 : 0;
+            }
+            bool slotUsed = false;
+#if OPT20_PSS_APPLY
+            if((slotPhase >= 0) and (max(readsIn, readsOut) <= double(OPT20_PSS_MAX_READS))) {
+                slotUsed = true;
+                ++opt20SlotUsedCount;
+                if((slotPhase == 1) != inPhase) {
+                    ++opt20SlotChangedCount;
+                }
+                inPhase = (slotPhase == 1);
+            }
+#endif
+            opt20Log << id(segment) << "\t" << assemblyGraph[segment].size() << "\t" << assemblyGraph[segment].length() << "\t" <<
+                anchorIdToString(assemblyGraph[v0].anchorId) << "\t" << anchorIdToString(assemblyGraph[v1].anchorId) << "\t" <<
+                tm[0][0] << "\t" << tm[0][1] << "\t" << tm[1][0] << "\t" << tm[1][1] << "\t" <<
+                hypothesis0.G << "\t" << hypothesis1.G << "\t" << int(readsInPhase) << "\t" <<
+                entS1[0] << "\t" << entN[0] << "\t" << entS1[1] << "\t" << entN[1] << "\t" <<
+                exitS1[0] << "\t" << exitN[0] << "\t" << exitS1[1] << "\t" << exitN[1] << "\t" <<
+                slotPhase << "\t" << int(slotUsed) << "\t" << int(inPhase) << "\t" <<
+                id(tangle.entrances[0]) << "\t" << id(tangle.entrances[1]) << "\t" <<
+                id(tangle.exits[0]) << "\t" << id(tangle.exits[1]) << "\t" <<
+                assemblyGraph[tangle.entrances[0]].size() << "\t" << assemblyGraph[tangle.entrances[1]].size() << "\t" <<
+                assemblyGraph[tangle.exits[0]].size() << "\t" << assemblyGraph[tangle.exits[1]].size() << "\n";
+        }
 
         if(debug) {
             cout << (inPhase ? "In-phase" : "Out-of-phase") << endl;
@@ -473,6 +577,8 @@ void AssemblyGraph::makePseudo()
         }
     }
 
+    cout << "opt20 pss: slots decided " << opt20SlotUsedCount << " segment pairings, " << opt20SlotChangedCount <<
+        " of them differently from the arbitrary read choice." << endl;
     performanceLog << timestamp << "AssemblyGraph::makePseudo ends." << endl;
     if(debug) {
         cout << "AssemblyGraph::makePseudo ends." << endl;
