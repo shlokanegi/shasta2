@@ -3,8 +3,9 @@
 #include <array>
 #include <fstream>
 #include <memory>
-#define OPT20_PSS_APPLY 0
-#define OPT20_PSS_MAX_READS 0
+#define OPT20_PSS_APPLY 1
+#define OPT20_PSS_STEPS 2000
+#define OPT20_PSS_MIN_S1 10
 #include "Anchor.hpp"
 #include <algorithm>
 #include <map>
@@ -166,8 +167,9 @@ void AssemblyGraph::makePseudo()
     }
 
     // opt20 variant pslog / pss: vg call's haplotype slot of an external anchor (@s0 / @s1 in its name), for the
-    // slot tie-break below. -1 when unknown. OPT20_PSS_APPLY and OPT20_PSS_MAX_READS are set by build_variants.sh.
-    const uint64_t opt20SlotSteps = 300;
+    // slot tie-break below. -1 when unknown. OPT20_PSS_APPLY, OPT20_PSS_STEPS and OPT20_PSS_MIN_S1 are set by
+    // build_variants.sh.
+    const uint64_t opt20SlotSteps = OPT20_PSS_STEPS;
     std::unique_ptr<ExternalAnchors> opt20ExternalAnchors;
     if(not assemblyGraph.options.externalAnchorsName.empty()) {
         opt20ExternalAnchors = std::make_unique<ExternalAnchors>(
@@ -294,9 +296,9 @@ void AssemblyGraph::makePseudo()
                 }
             }
             // The slots make a call when, on both sides, one branch carries the slot-1 anchors and the other
-            // (almost) none: at least 4 times as many, and they differ.
+            // (almost) none: at least OPT20_PSS_MIN_S1 of them, at least 4 times as many, and they differ.
             auto clear = [](uint64_t a, uint64_t b) {
-                return (a != b) and (max(a, b) >= 4 * min(a, b));
+                return (a != b) and (max(a, b) >= uint64_t(OPT20_PSS_MIN_S1)) and (max(a, b) >= 4 * min(a, b));
             };
             int slotPhase = -1;   // 1 in-phase, 0 out-of-phase, -1 no call
             if(clear(entS1[0], entS1[1]) and clear(exitS1[0], exitS1[1])) {
@@ -304,7 +306,9 @@ void AssemblyGraph::makePseudo()
             }
             bool slotUsed = false;
 #if OPT20_PSS_APPLY
-            if((slotPhase >= 0) and (max(readsIn, readsOut) <= double(OPT20_PSS_MAX_READS))) {
+            // Unanimous reads decide: at least one read for one pairing and none for the other.
+            const bool readsDecide = (min(readsIn, readsOut) == 0.) and (max(readsIn, readsOut) >= 1.);
+            if((slotPhase >= 0) and (not readsDecide)) {
                 slotUsed = true;
                 ++opt20SlotUsedCount;
                 if((slotPhase == 1) != inPhase) {
@@ -578,7 +582,7 @@ void AssemblyGraph::makePseudo()
     }
 
     cout << "opt20 pss: slots decided " << opt20SlotUsedCount << " segment pairings, " << opt20SlotChangedCount <<
-        " of them differently from the arbitrary read choice." << endl;
+        " of them differently from the read choice." << endl;
     performanceLog << timestamp << "AssemblyGraph::makePseudo ends." << endl;
     if(debug) {
         cout << "AssemblyGraph::makePseudo ends." << endl;
