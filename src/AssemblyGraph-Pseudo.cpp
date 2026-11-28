@@ -4,6 +4,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <string>
 #define OPT20_PSS_APPLY 2
 #define OPT20_PSS_STEPS 2000
 #define OPT20_PSS_MIN_S1 10
@@ -199,7 +200,7 @@ void AssemblyGraph::makePseudo()
         return -1;
     };
     std::ofstream opt20Log("PseudoPhasing-opt20.tsv");
-    opt20Log << "pass\tent_src\texit_src\tsegment\tsteps\tlength\tanchor0\tanchor1\tm00\tm01\tm10\tm11\tG0\tG1\treads_in_phase\t"
+    opt20Log << "connection\tcov_ratio\tseg_s1\tpass\tent_src\texit_src\tsegment\tsteps\tlength\tanchor0\tanchor1\tm00\tm01\tm10\tm11\tG0\tG1\treads_in_phase\t"
         "ent0_s1\tent0_n\tent1_s1\tent1_n\texit0_s1\texit0_n\texit1_s1\texit1_n\tslot_phase\tslot_used\tin_phase\t"
         "ent0\tent1\texit0\texit1\tent0_steps\tent1_steps\texit0_steps\texit1_steps\n";
     uint64_t opt20SlotUsedCount = 0;
@@ -285,6 +286,9 @@ void AssemblyGraph::makePseudo()
         // opt20 variant pslog / pss: the reads' pairing, the slots' pairing, and the tie-break.
         const bool readsInPhase = hypothesis0.connectivityMatrix[0][0];
         bool inPhase = readsInPhase;
+        int opt20Single = -1;       // pssd: entrance index of the one connection of a one-haplotype segment
+        int opt20SingleExit = -1;   // and its exit index
+        bool opt20Skip = false;     // pssd: a one-haplotype segment nobody can place
         {
             const auto& tm = tangleMatrix.tangleMatrix;
             const double readsIn = double(tm[0][0]) + double(tm[1][1]);
@@ -348,11 +352,60 @@ void AssemblyGraph::makePseudo()
             const bool readsDecide = (readsBest - readsOther >= 1.) and (readsOther <= 0.2 * readsBest);
             const bool bothKnown = (slotPhase >= 0);
             const bool oneKnown = ((entOrientation != 0) != (exitOrientation != 0));
-            if(not (readsDecide or bothKnown or ((opt20Pass == 1) and oneKnown) or (opt20Pass == 2))) {
+            // opt20 variant pssd: is this middle segment one haplotype's?
+            const double opt20CovS = assemblyGraph[segment].averageCoverage();
+            const double opt20CovEnt = assemblyGraph[tangle.entrances[0]].averageCoverage() +
+                assemblyGraph[tangle.entrances[1]].averageCoverage();
+            const double opt20CovExit = assemblyGraph[tangle.exits[0]].averageCoverage() +
+                assemblyGraph[tangle.exits[1]].averageCoverage();
+            const double opt20CovRatio = opt20CovS / max(1., 0.5 * (opt20CovEnt + opt20CovExit));
+            uint64_t opt20SegS1 = 0;
+            {
+                const AssemblyGraphEdge& sEdge = assemblyGraph[segment];
+                for(uint64_t k=1; k<sEdge.size(); k++) {
+                    if(opt20SlotOf(sEdge[k].anchorPair.anchorIdA) > 0) {
+                        ++opt20SegS1;
+                    }
+                }
+            }
+            const bool oneHaplotype = (opt20CovRatio < 0.7) and (assemblyGraph[segment].length() >= 30000);
+            if(oneHaplotype) {
+                // The reads that cross a one-haplotype segment are that haplotype's: they sit in one cell.
+                const double total = double(tm[0][0]) + double(tm[0][1]) + double(tm[1][0]) + double(tm[1][1]);
+                int bestI = 0;
+                int bestJ = 0;
+                double bestCell = -1.;
+                for(int i=0; i<2; i++) {
+                    for(int j=0; j<2; j++) {
+                        if(double(tm[i][j]) > bestCell) {
+                            bestCell = double(tm[i][j]);
+                            bestI = i;
+                            bestJ = j;
+                        }
+                    }
+                }
+                if((total >= 1.) and (bestCell >= 0.8 * total)) {
+                    opt20Single = bestI;
+                    opt20SingleExit = bestJ;
+                } else if(bothKnown) {
+                    const int entSlot1 = (entOrientation > 0) ? 0 : 1;
+                    const int exitSlot1 = (exitOrientation > 0) ? 0 : 1;
+                    const bool segmentIsSlot1 = (opt20SegS1 >= 10);
+                    opt20Single = segmentIsSlot1 ? entSlot1 : (1 - entSlot1);
+                    opt20SingleExit = segmentIsSlot1 ? exitSlot1 : (1 - exitSlot1);
+                } else if(opt20Pass < 2) {
+                    continue;   // wait for an orientation to be handed over
+                } else {
+                    opt20Skip = true;
+                }
+                if(opt20Single >= 0) {
+                    inPhase = (opt20Single == opt20SingleExit);
+                }
+            } else if(not (readsDecide or bothKnown or ((opt20Pass == 1) and oneKnown) or (opt20Pass == 2))) {
                 continue;   // not in this pass
             }
             bool slotUsed = false;
-            if(bothKnown and (not readsDecide)) {
+            if((not oneHaplotype) and bothKnown and (not readsDecide)) {
                 slotUsed = true;
                 ++opt20SlotUsedCount;
                 if((slotPhase == 1) != inPhase) {
@@ -361,7 +414,7 @@ void AssemblyGraph::makePseudo()
                 inPhase = (slotPhase == 1);
             }
             // Hand the known side's orientation to the two segments of the other side, through the pairing taken.
-            if(oneKnown) {
+            if(oneKnown and (not opt20Skip)) {
                 if(entOrientation != 0) {
                     opt20EdgeSlot[id(tangle.exits[inPhase ? 0 : 1])] = entOrientation;
                     opt20EdgeSlot[id(tangle.exits[inPhase ? 1 : 0])] = -entOrientation;
@@ -370,6 +423,9 @@ void AssemblyGraph::makePseudo()
                     opt20EdgeSlot[id(tangle.entrances[inPhase ? 1 : 0])] = -exitOrientation;
                 }
             }
+            opt20Log << (opt20Skip ? std::string("skip") : (opt20Single < 0 ? std::string("both") :
+                (std::to_string(opt20Single) + ">" + std::to_string(opt20SingleExit)))) << "\t" <<
+                opt20CovRatio << "\t" << opt20SegS1 << "\t";
             opt20Log << opt20Pass << "\t" << entSource << "\t" << exitSource << "\t";
             opt20Log << id(segment) << "\t" << assemblyGraph[segment].size() << "\t" << assemblyGraph[segment].length() << "\t" <<
                 anchorIdToString(assemblyGraph[v0].anchorId) << "\t" << anchorIdToString(assemblyGraph[v1].anchorId) << "\t" <<
@@ -388,8 +444,17 @@ void AssemblyGraph::makePseudo()
             cout << (inPhase ? "In-phase" : "Out-of-phase") << endl;
         }
 
-        // Now do the two connections.
+        // opt20 variant pssd: a one-haplotype segment nobody can place is left as it is.
+        if(opt20Skip) {
+            opt20Done[opt20Index] = true;
+            continue;
+        }
+
+        // Now do the two connections (pssd: only one for a one-haplotype segment).
         for(uint64_t i=0; i<2; i++) {
+            if((opt20Single >= 0) and (int(i) != opt20Single)) {
+                continue;
+            }
             const Segment entrance = tangle.entrances[i];
             const Segment exit = tangle.exits[inPhase ? i : (1-i)];
             if(debug) {
